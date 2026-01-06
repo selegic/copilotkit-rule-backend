@@ -93,14 +93,56 @@ async def salesforce_callback(code: str, request: Request):
 
 
 # --- CopilotKit AG-UI Endpoint ---
-# Since we need per-request access_token to create agent with MCP tools,
-# we create a custom endpoint that creates the agent dynamically.
+# Agents are cached by access_token to avoid recreating on every request.
+
+import time
+from typing import Dict, Tuple
+
+# Cache structure: {access_token: (ADKAgent, created_timestamp)}
+_agent_cache: Dict[str, Tuple[ADKAgent, float]] = {}
+AGENT_CACHE_TTL = 3600  # 1 hour TTL
+
+
+async def get_or_create_agent(access_token: str | None) -> ADKAgent:
+    """
+    Get a cached agent or create a new one.
+    Agents are cached by access_token with a TTL.
+    """
+    cache_key = access_token or "__no_token__"
+    current_time = time.time()
+    
+    # Check if we have a valid cached agent
+    if cache_key in _agent_cache:
+        agent, created_at = _agent_cache[cache_key]
+        if current_time - created_at < AGENT_CACHE_TTL:
+            print(f"[DEBUG] Using cached agent for token: {cache_key[:10]}...")
+            return agent
+        else:
+            print(f"[DEBUG] Cached agent expired for token: {cache_key[:10]}...")
+            del _agent_cache[cache_key]
+    
+    # Create new agent
+    print(f"[DEBUG] Creating new agent for token: {cache_key[:10] if access_token else 'None'}...")
+    adk_agent = await create_salesforce_adk_agent(access_token)
+    
+    agent = ADKAgent(
+        adk_agent=adk_agent,
+        app_name="salesforce_mcp_copilot",
+        user_id="default",
+    )
+    
+    # Cache the agent
+    _agent_cache[cache_key] = (agent, current_time)
+    print(f"[DEBUG] Cached agent, total cached: {len(_agent_cache)}")
+    
+    return agent
 
 @app.post("/copilotkit")
 async def copilotkit_endpoint(request: Request):
     """
     Custom CopilotKit endpoint that creates the ADK agent dynamically per request.
     This allows us to bind MCP tools using the access_token from the request.
+    Agents are cached by access_token to avoid recreating on every request.
     """
     body = await request.json()
     
@@ -116,15 +158,8 @@ async def copilotkit_endpoint(request: Request):
     
     print(f"[DEBUG] /copilotkit - access_token present: {'Yes' if access_token else 'No'}")
     
-    # Create ADK agent dynamically with MCP tools
-    adk_agent = await create_salesforce_adk_agent(access_token)
-    
-    # Create AG-UI ADK wrapper
-    agent = ADKAgent(
-        adk_agent=adk_agent,
-        app_name="salesforce_mcp_copilot",
-        user_id="default",
-    )
+    # Get or create cached agent
+    agent = await get_or_create_agent(access_token)
     
     # Parse the request body into RunAgentInput
     try:
