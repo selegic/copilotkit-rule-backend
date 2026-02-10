@@ -3,6 +3,7 @@ from typing import Annotated, Any
 import json
 import logging
 import uuid
+import os
 
 logger = logging.getLogger(__name__)
 from langchain.agents import create_agent
@@ -10,10 +11,78 @@ from copilotkit import CopilotKitState, CopilotKitMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import tool
 from langchain_core.messages import ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.prebuilt.tool_node import ToolRuntime
 from langgraph.types import Command
 from langgraph.checkpoint.memory import InMemorySaver
 from .models.object_metadata import ObjectMetadata, parse_salesforce_metadata
+from .models.metadata_map import MetadataMap
+
+# Langfuse tracing - only import if available
+_langfuse_available = False
+_LangfuseHandler: type | None = None
+
+try:
+    from langfuse.langchain import CallbackHandler as _LangfuseHandlerClass
+
+    _LangfuseHandler = _LangfuseHandlerClass
+    _langfuse_available = True
+except ImportError:
+    pass
+
+
+class LangfuseTracingMiddleware:
+    """
+    Middleware that adds Langfuse tracing with session_id correlation.
+
+    Uses the thread_id from CopilotKit state as the session_id to group
+    all traces from the same conversation together in Langfuse.
+
+    Session ID is passed via metadata['langfuse_session_id'] as per Langfuse docs.
+    """
+
+    trace_name: str
+    _enabled: bool
+
+    def __init__(self, trace_name: str = "cpq_rule_agent"):
+        self.trace_name = trace_name
+        self._enabled = _langfuse_available and bool(os.getenv("LANGFUSE_SECRET_KEY"))
+
+    def __call__(self, config: RunnableConfig) -> RunnableConfig:
+        if not self._enabled or _LangfuseHandler is None:
+            return config
+
+        # Extract thread_id from configurable (set by CopilotKit/LangGraph)
+        configurable = config.get("configurable", {})
+        thread_id = configurable.get("thread_id")
+
+        if not thread_id:
+            logger.debug(
+                "No thread_id found in config, skipping Langfuse session correlation"
+            )
+            return config
+
+        # Create Langfuse callback handler
+        langfuse_handler = _LangfuseHandler()
+
+        # Add to existing callbacks
+        existing_callbacks = config.get("callbacks") or []
+        if isinstance(existing_callbacks, list):
+            new_callbacks = existing_callbacks + [langfuse_handler]
+        else:
+            new_callbacks = [langfuse_handler]
+
+        # Set session_id via metadata for conversation grouping
+        existing_metadata = config.get("metadata", {}) or {}
+        new_metadata = {
+            **existing_metadata,
+            "langfuse_session_id": str(
+                thread_id
+            ),  # Groups all traces in this conversation
+        }
+
+        return {**config, "callbacks": new_callbacks, "metadata": new_metadata}
+
 
 # System prompt for the Condition Function Generator Agent
 CONDITION_GENERATOR_PROMPT = """
@@ -26,11 +95,24 @@ evaluate conditions and MUST return `true` or `false`.
 You MUST follow this workflow for EVERY request:
 
 1. **FIRST**: Call `get_context_object_metadata` tool to fetch the available fields
-2. **ANALYZE**: Review the returned metadata to understand available fields, types, and picklist values  
-3. **GENERATE**: Create the JavaScript condition code using ONLY the fields from the metadata
-4. **SAVE**: Call `set_condition_function` tool to save the generated code
+2. **ANALYZE RELATIONSHIPS**: Review the returned metadata. For any fields with `type: "reference"` and `reference_to` arrays,
+   determine which related objects are needed for the user's query.
+3. **REQUEST RELATED METADATA**: If the query requires fields from related objects, call `request_related_object_metadata` 
+   with the list of related object API names. This updates the agent state with the requested objects.
+4. **FETCH RELATED METADATA**: Immediately after requesting, call the frontend tool `fetch_related_object_metadata` 
+   with the same list of object API names (as a JSON array string, e.g., '["Product2", "SBQQ__Quote__c"]').
+   This frontend tool will:
+   - Call Salesforce `describeSObject` for each related object
+   - Store the fetched metadata in the agent state under `related_objects_metadata`
+   - Return the fetched metadata
+5. **GET RELATED METADATA**: Call `get_related_object_metadata` to retrieve the fetched metadata from state.
+   This returns the complete field information for each related object.
+6. **GENERATE**: Create the JavaScript condition code using fields from BOTH the context object AND related objects.
+7. **SAVE**: Call `set_condition_function` tool to save the generated code.
+8. **EDIT rest of the rule**: Use `update_rule_fields` tool to update the rest of the rule fields.
 
 ⚠️ NEVER generate code without first calling `get_context_object_metadata`!
+⚠️ If the query references related objects (e.g., "Product's Family", "Quote's Status"), you MUST fetch their metadata first!
 
 ## Understanding the Context Object
 
@@ -240,13 +322,24 @@ class ConditionProcessorAgentState(CopilotKitState):
     # Metadata about the context object (Quote, QuoteLine, Option) including available fields
     # This field uses a custom reducer that can accept JSON strings or dicts
     # and automatically converts them to ObjectMetadata
-    context_object: Annotated[ObjectMetadata | None, context_object_reducer]
+    context_object: ObjectMetadata | None
 
     # The generated condition function string that will be evaluated by ConditionProcessor
     condition_function: str | None
 
     # The user's natural language query describing the condition they want to create
     query: str | None
+
+    # List of related object API names that need metadata fetched by the frontend
+    required_related_objects: list[str] | None
+
+    # Metadata for related objects (populated by frontend after fetch_related_object_metadata tool)
+    related_objects_metadata: dict[str, Any] | None
+
+    # Full metadata map of all fetched Salesforce object describe results
+    # Keyed by object API name (e.g., 'Quote__c', 'Account')
+    # Populated by frontend from useRecursiveMetadata hook
+    metadata_map: MetadataMap | None
 
 
 class ConditionContext(str, Enum):
@@ -291,6 +384,87 @@ def get_context_object_metadata(tool_runtime: ToolRuntime) -> str:
 
 
 @tool
+def request_related_object_metadata(object_api_names: list[str], runtime: ToolRuntime):
+    """
+    Request metadata for related Salesforce objects.
+
+    Call this tool when you need to access fields from related objects (via lookup/reference fields).
+    The frontend will fetch the describe metadata for each object and populate the agent state.
+
+    After calling this, use `get_related_object_metadata` to retrieve the fetched metadata.
+
+    Args:
+        object_api_names: List of Salesforce object API names (e.g., ["Product2", "SBQQ__Quote__c"])
+
+    Returns:
+        Command that updates the required_related_objects state field
+    """
+    logger.info("request_related_object_metadata called with: %s", object_api_names)
+    return Command(
+        update={
+            "required_related_objects": object_api_names,
+            "messages": [
+                ToolMessage(
+                    content=f"Requested metadata for related objects: {object_api_names}. "
+                    "The frontend will fetch and populate. Call get_related_object_metadata to retrieve once available.",
+                    tool_call_id=runtime.tool_call_id,
+                )
+            ],
+        }
+    )
+
+
+@tool
+def get_related_object_metadata(tool_runtime: ToolRuntime) -> str:
+    """
+    Retrieve metadata for related objects that were previously requested.
+
+    Call this AFTER calling `request_related_object_metadata` to get the fetched metadata.
+
+    Returns:
+        JSON string containing the related objects metadata, keyed by object API name.
+    """
+    state = tool_runtime.state
+    required_objects = state.get("required_related_objects", [])
+
+    metadata_map: MetadataMap | None = state.get("metadata_map", None)
+
+    if metadata_map is None:
+        return json.dumps(
+            {
+                "error": "No metadata map available. Ensure the frontend has fetched the metadata."
+            }
+        )
+
+    related_metadata = {
+        obj_api_name: metadata_map.get(obj_api_name)
+        for obj_api_name in required_objects
+    }
+
+    logger.info(
+        "get_related_object_metadata called - related_objects_metadata: %s",
+        related_metadata,
+    )
+
+    if related_metadata is None:
+        return json.dumps(
+            {
+                "error": "No related object metadata available yet. "
+                "Ensure the frontend has fetched the metadata after request_related_object_metadata was called."
+            }
+        )
+
+    if isinstance(related_metadata, dict):
+        return json.dumps(related_metadata, indent=2)
+    else:
+        return json.dumps(
+            {
+                "error": f"Unexpected related_objects_metadata type: {type(related_metadata)}"
+            }
+        )
+
+
+@tool
 def set_condition_function(condition_code: str, runtime: ToolRuntime):
     """
     Set the generated condition function code.
@@ -329,7 +503,12 @@ def create_advanced_rule_agent(model: BaseChatModel):
     """
     graph = create_agent(
         model=model,
-        tools=[get_context_object_metadata, set_condition_function],
+        tools=[
+            get_context_object_metadata,
+            request_related_object_metadata,
+            get_related_object_metadata,
+            set_condition_function,
+        ],
         middleware=[CopilotKitMiddleware()],
         system_prompt=CONDITION_GENERATOR_PROMPT,
         state_schema=ConditionProcessorAgentState,

@@ -4,7 +4,8 @@
     ],
     "graphs": {
         "cpq_agent": "./cpqai_rule_engine/cpq_graph.py:graph",
-        "lcv1_agent": "./cpqai_rule_engine/graph.py:graph"
+        "lcv1_agent": "./cpqai_rule_engine/graph.py:graph",
+        "rule_deepagent": "./rule_deepagent/agent.py:graph"
     },
     "env": ".env"
 }
